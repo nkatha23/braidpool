@@ -99,8 +99,9 @@ async fn main() -> Result<(), Box<dyn Error>> {
     let _ibd_handler = tokio::spawn(async move {
         ibd_manager.run_ibd_handler().await;
     });
-    //False if not under ibd or in audit mode otherwise true at start will be in IBD by default
-    let ibd_or_not: AtomicBool = if args.audit {
+    //False if not under ibd, in audit mode, or standalone; otherwise true (in IBD) at start.
+    //Standalone serves miners immediately without a braid sync (single-node / benchmarking).
+    let ibd_or_not: AtomicBool = if args.audit || args.standalone {
         AtomicBool::new(false)
     } else {
         AtomicBool::new(true)

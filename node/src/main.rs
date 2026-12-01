@@ -501,7 +501,7 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     });
 
                                     if let Err(e) = channel
-                                        .send(serde_json::to_string(&miner_response).unwrap())
+                                        .send(Arc::new(serde_json::to_string(&miner_response).unwrap()))
                                         .await
                                     {
                                         error!(

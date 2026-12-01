@@ -58,6 +58,7 @@ pub mod db;
 pub mod error;
 pub mod ibd_manager;
 pub mod ipc;
+pub mod multicast;
 pub mod peer_manager;
 pub mod rpc_server;
 pub mod stratum;

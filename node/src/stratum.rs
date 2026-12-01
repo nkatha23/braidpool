@@ -302,7 +302,7 @@ impl DownstreamClient {
         &mut self,
         client_request: StandardRequest,
         global_job_store: Arc<Mutex<GlobalJobStore>>,
-        response_message_sender: mpsc::Sender<String>,
+        response_message_sender: mpsc::Sender<Arc<String>>,
         notification_sender: mpsc::Sender<NotifyCmd>,
         peer_addr: String,
         swarm_handler: Arc<Mutex<SwarmHandler>>,
@@ -422,7 +422,10 @@ impl DownstreamClient {
                     response = %response_json_string,
                     "Sending response to downstream"
                 );
-                match response_message_sender.send(response_json_string).await {
+                match response_message_sender
+                    .send(Arc::new(response_json_string))
+                    .await
+                {
                     Ok(_) => {
                         debug!(
                             connection_id = %connection_id_hex,
@@ -454,7 +457,9 @@ impl DownstreamClient {
                             "params": [miner_difficulty]
                         });
                         if let Err(e) = response_message_sender
-                            .send(serde_json::to_string(&set_difficulty_msg).unwrap())
+                            .send(Arc::new(
+                                serde_json::to_string(&set_difficulty_msg).unwrap(),
+                            ))
                             .await
                         {
                             error!("Failed to send difficulty to miner: {}", e);
@@ -2265,6 +2270,12 @@ pub struct Notifier {
     notification_receiver: mpsc::Receiver<NotifyCmd>,
     /// Global job store shared across all miner connections.
     pub job_store: Arc<Mutex<GlobalJobStore>>,
+    /// Optional UDP multicast broadcaster for job fan-out on a trusted LAN.
+    ///
+    /// `None` (the default) keeps delivery unicast-only, so behavior is unchanged. When
+    /// set, each `mining.notify` broadcast also sends one multicast packet, reusing the
+    /// already-serialized payload.
+    multicast: Option<crate::multicast::MulticastBroadcaster>,
 }
 ///Since the prev_block_hash received in `gbt` is in BigEndian format it must be converted to `Little endian`.
 fn _to_little_endian(hex_str: &str) -> String {
@@ -2303,7 +2314,16 @@ impl Notifier {
         Self {
             notification_receiver: notification_rx,
             job_store,
+            multicast: None,
         }
+    }
+
+    /// Enables UDP multicast job fan-out on this notifier.
+    ///
+    /// Until this is called the notifier delivers `mining.notify` over unicast only.
+    /// Once set, each broadcast additionally sends one multicast packet per job.
+    pub fn set_multicast(&mut self, broadcaster: crate::multicast::MulticastBroadcaster) {
+        self.multicast = Some(broadcaster);
     }
     ///Constructing the mining.notify template following the corrsponding attributes to be sent as a job to the downstream miner for
     ///mining to take place .
@@ -2526,7 +2546,7 @@ impl Notifier {
         })?;
         connection_entry
             .sender
-            .send(json_str.clone())
+            .send(Arc::new(json_str.clone()))
             .await
             .map_err(|e| StratumErrors::NotifyMessageNotSent {
                 error: format!("Failed to send upstream job to {}: {}", peer_addr, e),
@@ -2646,33 +2666,41 @@ impl Notifier {
                     let numeric_job_id =
                         self.job_store.lock().await.insert(template_id, job_details);
 
+                    // Serialize the mining.notify payload once: it is identical for every
+                    // miner (the per-connection extranonce1 is sent at subscribe, not here).
+                    // The Arc holds the canonical bytes so each send is a cheap pointer
+                    // clone, and the multicast broadcaster can later reuse the same payload.
+                    let job_notification_response = JobNotificationResponse {
+                        method: "mining.notify".to_string(),
+                        params: json!([
+                            numeric_job_id.to_string(),
+                            job_notification.prevhash,
+                            job_notification.coinbase1,
+                            job_notification.coinbase2,
+                            job_notification.merkle_branches,
+                            job_notification.version,
+                            job_notification.nbits,
+                            job_notification.ntime,
+                            job_notification.clean_jobs
+                        ]),
+                    };
+                    let job_notification_json = match serde_json::to_string(
+                        &job_notification_response,
+                    ) {
+                        Ok(json) => Arc::new(json),
+                        Err(e) => {
+                            error!(error = %e, "Failed to serialize job notification; skipping broadcast");
+                            continue;
+                        }
+                    };
+
                     for (peer_adr, connection_info) in &connection_snapshot {
                         let connection_id_hex = format!("{:x}", connection_info.connection_id);
-                        let job_notification = job_notification.clone();
-                        let job_notification_response = JobNotificationResponse {
-                            method: "mining.notify".to_string(),
-                            params: json!([
-                                numeric_job_id.to_string(),
-                                job_notification.prevhash,
-                                job_notification.coinbase1,
-                                job_notification.coinbase2,
-                                job_notification.merkle_branches,
-                                job_notification.version,
-                                job_notification.nbits,
-                                job_notification.ntime,
-                                job_notification.clean_jobs
-                            ]),
-                        };
-
-                        let job_notification_json =
-                            match serde_json::to_string(&job_notification_response) {
-                                Ok(json) => json,
-                                Err(e) => {
-                                    error!(error = %e, "Failed to serialize job notification");
-                                    continue;
-                                }
-                            };
-                        if let Err(e) = connection_info.sender.send(job_notification_json).await {
+                        if let Err(e) = connection_info
+                            .sender
+                            .send(Arc::clone(&job_notification_json))
+                            .await
+                        {
                             error!(
                                 connection_id = %connection_id_hex,
                                 peer = %peer_adr,
@@ -2686,6 +2714,15 @@ impl Notifier {
                                 job_id = %numeric_job_id,
                                 "Dispatched job to peer"
                             );
+                        }
+                    }
+
+                    // Also fan the identical payload out over multicast when a broadcaster
+                    // is configured. Reuses the same serialized bytes, so no extra
+                    // allocation; a node without multicast configured skips this.
+                    if let Some(mc) = &self.multicast {
+                        if let Err(e) = mc.broadcast(&job_notification_json).await {
+                            warn!(error = %e, "Failed to broadcast job via multicast");
                         }
                     }
                 }
@@ -2882,12 +2919,16 @@ impl Notifier {
                             return Err(error);
                         }
                     };
-                    match connection_entry.sender.send(job_notification).await {
+                    match connection_entry
+                        .sender
+                        .send(Arc::new(job_notification))
+                        .await
+                    {
                         Ok(_) => {}
                         Err(error) => {
                             return Err(StratumErrors::NotifyMessageNotSent {
                                 error: error.to_string(),
-                                msg: error.0,
+                                msg: error.0.to_string(),
                                 msg_type: "LatestTemplateSent".to_string(),
                             })
                         }
@@ -3006,7 +3047,7 @@ impl Notifier {
                     for (peer_addr, downstream_channel) in &downstream_channel_mapping {
                         if let Err(e) = downstream_channel
                             .sender
-                            .send(job_notification_str.clone())
+                            .send(Arc::new(job_notification_str.clone()))
                             .await
                         {
                             error!("Failed to send upstream job to {}: {}", peer_addr, e);
@@ -3098,10 +3139,9 @@ impl Notifier {
                                     "method": "mining.set_extranonce",
                                     "params": [new_extranonce1_hex, 1]
                                 });
-                                if let Err(e) = connection_entry
-                                    .sender
-                                    .try_send(serde_json::to_string(&set_extranonce_msg).unwrap())
-                                {
+                                if let Err(e) = connection_entry.sender.try_send(Arc::new(
+                                    serde_json::to_string(&set_extranonce_msg).unwrap(),
+                                )) {
                                     error!(peer = %peer_addr, "Miner buffer full or closed. Disconnecting: {}", e);
                                     failed_peers.push(peer_addr.clone());
                                 } else {
@@ -3140,7 +3180,9 @@ impl Notifier {
                     for (peer_addr, channel) in downstream_channel_mapping.iter() {
                         if let Err(e) = channel
                             .sender
-                            .send(serde_json::to_string(&set_difficulty_msg).unwrap())
+                            .send(Arc::new(
+                                serde_json::to_string(&set_difficulty_msg).unwrap(),
+                            ))
                             .await
                         {
                             error!("Failed to send difficulty to {}: {}", peer_addr, e);
@@ -3178,7 +3220,7 @@ pub enum ControlMsg {
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub connection_id: u32,
-    pub sender: mpsc::Sender<String>,
+    pub sender: mpsc::Sender<Arc<String>>,
     pub control_tx: mpsc::Sender<ControlMsg>,
 }
 
@@ -3373,12 +3415,12 @@ impl ConnectionMapping {
             });
             let _ = connection_info
                 .sender
-                .try_send(serde_json::to_string(&error_msg).unwrap());
+                .try_send(Arc::new(serde_json::to_string(&error_msg).unwrap()));
 
             // Then send disconnect signal
             let _ = connection_info
                 .sender
-                .try_send(DISCONNECT_SIGNAL.to_string());
+                .try_send(Arc::new(DISCONNECT_SIGNAL.to_string()));
             info!(
                 peer = %peer_addr,
                 connection_id = %connection_info.connection_id,
@@ -3410,7 +3452,7 @@ impl ConnectionMapping {
             // Send the explicit signal
             let _ = connection_info
                 .sender
-                .try_send(DISCONNECT_SIGNAL.to_string());
+                .try_send(Arc::new(DISCONNECT_SIGNAL.to_string()));
 
             // Drop the connection info, closes the channel
             drop(connection_info);
@@ -3451,7 +3493,7 @@ impl ConnectionMapping {
         self.worker_to_peer.get(worker_name)
     }
 
-    pub fn get_channel_for_worker(&self, worker_name: &str) -> Option<&mpsc::Sender<String>> {
+    pub fn get_channel_for_worker(&self, worker_name: &str) -> Option<&mpsc::Sender<Arc<String>>> {
         self.get_peer_for_worker(worker_name)
             .and_then(|peer| self.downstream_channel_mapping.get(peer))
             .map(|info| &info.sender)
@@ -3461,7 +3503,7 @@ impl ConnectionMapping {
         &mut self,
         peer_addr: String,
         connection_id: u32,
-        peer_msg_sender: mpsc::Sender<String>,
+        peer_msg_sender: mpsc::Sender<Arc<String>>,
         control_tx: mpsc::Sender<ControlMsg>,
     ) {
         self.downstream_channel_mapping.insert(
@@ -3810,9 +3852,9 @@ impl Server {
         peer_addr: SocketAddr,
         stream_reader: OwnedReadHalf,
         mut stream_writer: OwnedWriteHalf,
-        downstream_receiver: &mut mpsc::Receiver<String>,
+        downstream_receiver: &mut mpsc::Receiver<Arc<String>>,
         global_job_store: Arc<Mutex<GlobalJobStore>>,
-        downstream_message_sender: mpsc::Sender<String>,
+        downstream_message_sender: mpsc::Sender<Arc<String>>,
         notification_sender: mpsc::Sender<NotifyCmd>,
         swarm_handler: Arc<Mutex<SwarmHandler>>,
         audit_dag: Option<Arc<Mutex<crate::audit::AuditDAG>>>,
@@ -3841,7 +3883,7 @@ impl Server {
                 msg_option = downstream_receiver.recv() => {
                     match msg_option {
                         Some(message) => {
-                            if message == DISCONNECT_SIGNAL {
+                            if message.as_str() == DISCONNECT_SIGNAL {
                                 info!(peer = %peer_addr, "Received explicit disconnect signal");
                                 break;
                             }
@@ -3923,7 +3965,7 @@ impl Server {
                                         });
 
                                         if let Err(e) = downstream_message_sender
-                                            .send(error_response.to_string())
+                                            .send(Arc::new(error_response.to_string()))
                                             .await
                                         {
                                             error!("Failed to send error response: {}", e);

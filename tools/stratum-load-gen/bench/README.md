@@ -132,6 +132,28 @@ fan-out loop — is **not** captured by the current load generator (it records i
 gaps, not block-to-notify latency). Adding it is the highest-value load-gen enhancement
 for this question; until then, the signals above are indirect but sufficient for the A/B.
 
+## Results (reference run, single co-located 8 GB host)
+
+Single async (Tokio) braidpool node on regtest, load generator on the same host.
+
+**Memory per connection ≈ 7 kB.** 0 → 1,000 held connections moved server RSS from ~49 MB
+to ~56 MB. Extrapolated: **~300 MB at 40k connections** (≤~1.5 GB pessimistically including
+retained allocations) — not hundreds of GB. The hundreds-of-GB figure fits
+thread-per-connection pools; an async runtime is far leaner.
+
+**Fan-out latency degrades at a few thousand miners.** `submit_rtt` p99 climbs roughly
+linearly and crosses the ~100 ms stale-job threshold around **3,000 miners on a single
+node** (single-build sweep: 24 ms @500 → 44 ms @1k → 69 ms @2k → 101 ms @3k). So a single
+fan-out point has a real ceiling at a few thousand miners — which is the scale at which an
+aggregation tier (an SV2 translator per region) distributes the load.
+
+**Serialize-once A/B: inconclusive on this hardware.** The serialize-once change is a
+server-CPU saving (N encodings → 1, on the order of milliseconds of notifier-task time).
+On a co-located 8 GB host the latency noise (hundreds of ms to seconds under memory
+pressure) swamps that signal, and run-ordering confounds the comparison. Quantifying the
+delta needs server-side CPU profiling (a flamegraph of the broadcast loop) or a `criterion`
+microbenchmark of the fan-out, on a dedicated host — not client-side latency here.
+
 ## Caveats (read before trusting the numbers)
 
 - **Client latency is a proxy for server cost.** The harness measures what miners

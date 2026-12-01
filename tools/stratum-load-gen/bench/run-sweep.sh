@@ -58,10 +58,13 @@ for N in "${MINERS[@]}"; do
   # job and job_interval is never sampled.
   INTERVAL="${BLOCK_INTERVAL:-3}" "$HERE/gen-blocks.sh" &
   ticker=$!
+  # Sample server RAM + connection count so RAM-per-connection can be derived.
+  "$HERE/monitor.sh" "$OUT/resource-$LABEL-$N.csv" 2 &
+  monitor=$!
   # The load-gen prints its p50/p95/p99/max summary on exit; capture it too.
   "$LG" --target "$TARGET" --miners "$N" --submit-rate "$RATE" \
         --duration "$DURATION" --ramp-up "$RAMP" --output "$csv" 2>&1 | tee "$log"
-  kill "$ticker" 2>/dev/null || true
+  kill "$ticker" "$monitor" 2>/dev/null || true
   echo "  -> $csv"
   sleep 5   # let the server drain connections between runs
 done

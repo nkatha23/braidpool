@@ -2270,6 +2270,12 @@ pub struct Notifier {
     notification_receiver: mpsc::Receiver<NotifyCmd>,
     /// Global job store shared across all miner connections.
     pub job_store: Arc<Mutex<GlobalJobStore>>,
+    /// Optional UDP multicast broadcaster for job fan-out on a trusted LAN.
+    ///
+    /// `None` (the default) keeps delivery unicast-only, so behavior is unchanged. When
+    /// set, each `mining.notify` broadcast also sends one multicast packet, reusing the
+    /// already-serialized payload.
+    multicast: Option<crate::multicast::MulticastBroadcaster>,
 }
 ///Since the prev_block_hash received in `gbt` is in BigEndian format it must be converted to `Little endian`.
 fn _to_little_endian(hex_str: &str) -> String {
@@ -2308,7 +2314,16 @@ impl Notifier {
         Self {
             notification_receiver: notification_rx,
             job_store,
+            multicast: None,
         }
+    }
+
+    /// Enables UDP multicast job fan-out on this notifier.
+    ///
+    /// Until this is called the notifier delivers `mining.notify` over unicast only.
+    /// Once set, each broadcast additionally sends one multicast packet per job.
+    pub fn set_multicast(&mut self, broadcaster: crate::multicast::MulticastBroadcaster) {
+        self.multicast = Some(broadcaster);
     }
     ///Constructing the mining.notify template following the corrsponding attributes to be sent as a job to the downstream miner for
     ///mining to take place .
@@ -2699,6 +2714,15 @@ impl Notifier {
                                 job_id = %numeric_job_id,
                                 "Dispatched job to peer"
                             );
+                        }
+                    }
+
+                    // Also fan the identical payload out over multicast when a broadcaster
+                    // is configured. Reuses the same serialized bytes, so no extra
+                    // allocation; a node without multicast configured skips this.
+                    if let Some(mc) = &self.multicast {
+                        if let Err(e) = mc.broadcast(&job_notification_json).await {
+                            warn!(error = %e, "Failed to broadcast job via multicast");
                         }
                     }
                 }

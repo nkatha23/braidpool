@@ -73,6 +73,22 @@ impl Braid {
         compute_block_hash(&bead.block_header, self.network)
     }
 
+    /// Returns whether `bead` proves the work it commits to.
+    ///
+    /// A bead is valid proof-of-work only if its block header hashes at or below the
+    /// `weak_target` recorded in its committed metadata. Checking against the *committed*
+    /// target (not just the header's own bits) binds the work actually done to the target
+    /// the bead claims, so a peer cannot mine against an easy target while committing a
+    /// harder one to inflate the bead's weight. Hashing is network-aware, so the
+    /// cpunet-specific block hash is used where applicable.
+    ///
+    /// This is a receive-path check for beads from peers; locally mined beads are already
+    /// valid by construction.
+    pub fn bead_has_valid_pow(&self, bead: &Bead) -> bool {
+        let target = bitcoin::Target::from_compact(bead.committed_metadata.weak_target);
+        target.is_met_by(compute_block_hash(&bead.block_header, self.network))
+    }
+
     pub fn reset(&mut self) {
         self.beads.clear();
         self.tips.clear();

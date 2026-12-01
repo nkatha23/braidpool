@@ -1144,6 +1144,12 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                       let mut braid_data = braid.write().await;
                                       let bead_hash = braid_data.compute_bead_hash(&bead);
                                  info!(bead = ?bead, hash = %bead_hash, "Received bead");
+                                      // Reject beads from peers that don't prove the work they commit to,
+                                      // before they enter the braid or the orphan set.
+                                      if !braid_data.bead_has_valid_pow(&bead) {
+                                          warn!(hash = %bead_hash, "Rejecting bead with invalid proof-of-work from peer");
+                                          continue;
+                                      }
                                 let status = {
                                           braid_data.extend(&bead)
                                       };
@@ -1610,6 +1616,16 @@ async fn main() -> Result<(), Box<dyn Error>> {
                                     for bead in beads.into_iter() {
                                         let mut braid_data = braid.write().await;
                                         let bead_hash = braid_data.compute_bead_hash(&bead);
+                                        // Reject beads that don't prove the work they commit to, and
+                                        // penalize the peer, before they enter the braid or orphan set.
+                                        if !braid_data.bead_has_valid_pow(&bead) {
+                                            warn!(hash = %bead_hash, "Rejecting bead with invalid proof-of-work from peer");
+                                            {
+                                                let mut peer_manager = peer_manager_arc.write().await;
+                                                peer_manager.penalize_for_invalid_bead(&peer);
+                                            }
+                                            continue;
+                                        }
                                         let status = braid_data.extend(&bead);
                                         let curr_beadhash = bead_hash.to_string();
                                         if let braid::AddBeadStatus::InvalidBead = status {

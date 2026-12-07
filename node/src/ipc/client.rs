@@ -1048,15 +1048,31 @@ impl SharedBitcoinClient {
                                 "Block submitted successfully"
                             );
                         } else {
-                            error!(
-                                template_id = %template_id,
-                                block_hash = %block_hash,
-                                version = %version,
-                                timestamp = %timestamp,
-                                nonce = %nonce,
-                                reason = %result.reason,
-                                "Block submission rejected by Bitcoin Core"
-                            );
+                            // A solution that loses the race to another block comes back
+                            // as a stale rejection. On fast networks (regtest/cpunet) that
+                            // is expected under a high submission rate, not an error, so it
+                            // is logged at debug; only a genuinely invalid block is an error.
+                            let is_stale = result.reason.contains("stale")
+                                || result.reason.contains("prevblk")
+                                || result.reason.contains("inconclusive");
+                            if is_stale {
+                                debug!(
+                                    template_id = %template_id,
+                                    block_hash = %block_hash,
+                                    reason = %result.reason,
+                                    "Block submission rejected as stale"
+                                );
+                            } else {
+                                error!(
+                                    template_id = %template_id,
+                                    block_hash = %block_hash,
+                                    version = %version,
+                                    timestamp = %timestamp,
+                                    nonce = %nonce,
+                                    reason = %result.reason,
+                                    "Block submission rejected by Bitcoin Core"
+                                );
+                            }
                         }
                         let _ = response.send(Ok(result));
                     }

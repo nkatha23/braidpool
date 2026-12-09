@@ -989,27 +989,43 @@ impl DownstreamClient {
 
                 // If valid block found, send to submission channel
                 if let Some(ref submission_tx) = self.block_submission_tx {
-                    let submission = BlockSubmissionRequest {
-                        template_id: template_id.clone(),
-                        header: header.clone(),
-                        coinbase_transaction: coinbase_tx_for_submission.clone(),
-                    };
+                    // Skip submissions built on a superseded tip: bitcoin would reject them as
+                    // stale anyway, and under a high submission rate (e.g. a trivial regtest
+                    // target) they would otherwise flood the block-submission queue. A block on
+                    // the current tip always passes this check, so a real block is never dropped.
+                    let current_tip = global_job_store.lock().await.current_tip();
+                    let is_stale = current_tip.map_or(false, |tip| header.prev_blockhash != tip);
+                    if is_stale {
+                        debug!(
+                            connection_id = %connection_id_hex,
+                            template_id = %template_id,
+                            submission_tip = %header.prev_blockhash,
+                            current_tip = ?current_tip,
+                            "Skipping stale block submission — bitcoin tip advanced"
+                        );
+                    } else {
+                        let submission = BlockSubmissionRequest {
+                            template_id: template_id.clone(),
+                            header: header.clone(),
+                            coinbase_transaction: coinbase_tx_for_submission.clone(),
+                        };
 
-                    match submission_tx.send(submission) {
-                        Ok(_) => {
-                            debug!(
-                                connection_id = %connection_id_hex,
-                                template_id = %template_id,
-                                "Block sent to submission handler"
-                            );
-                        }
-                        Err(e) => {
-                            error!(
-                                connection_id = %connection_id_hex,
-                                error = %e,
-                                template_id = %template_id,
-                                "Failed to send block submission"
-                            );
+                        match submission_tx.send(submission) {
+                            Ok(_) => {
+                                debug!(
+                                    connection_id = %connection_id_hex,
+                                    template_id = %template_id,
+                                    "Block sent to submission handler"
+                                );
+                            }
+                            Err(e) => {
+                                error!(
+                                    connection_id = %connection_id_hex,
+                                    error = %e,
+                                    template_id = %template_id,
+                                    "Failed to send block submission"
+                                );
+                            }
                         }
                     }
                 } else {
@@ -2254,6 +2270,19 @@ impl GlobalJobStore {
             .filter(|(_, tid)| **tid == *template_id)
             .map(|(&id, _)| id)
             .max()
+    }
+
+    /// Previous-block hash of the most recently inserted template — the bitcoin tip that
+    /// current work builds on. Returns `None` before any template is stored.
+    ///
+    /// The newest template always carries the highest assigned job id (`next_job_id - 1`)
+    /// and is never evicted (eviction removes the oldest), so this lookup is cheap and exact.
+    pub fn current_tip(&self) -> Option<bitcoin::BlockHash> {
+        let latest_job_id = self.next_job_id.checked_sub(1)?;
+        let template_id = self.job_id_to_template.get(&latest_job_id)?;
+        self.jobs
+            .get(template_id)
+            .map(|job| job.blocktemplate.previousblockhash)
     }
 }
 
@@ -5263,6 +5292,38 @@ mod global_job_store_tests {
         assert!(store.get_by_job_id(j1).is_ok());
         assert!(store.get_by_job_id(j2).is_ok());
         assert!(store.get_by_job_id(j3).is_ok());
+    }
+
+    #[test]
+    fn current_tip_tracks_newest_template() {
+        use bitcoin::hashes::Hash as _;
+
+        let mut store = GlobalJobStore::new(3);
+        assert_eq!(store.current_tip(), None, "no templates yet");
+
+        let tip_a = bitcoin::BlockHash::from_byte_array([1u8; 32]);
+        let tip_b = bitcoin::BlockHash::from_byte_array([2u8; 32]);
+
+        let job_with_tip = |tip| {
+            let mut template = BlockTemplate::default();
+            template.previousblockhash = tip;
+            Arc::new(JobDetails {
+                blocktemplate: template,
+                coinbase1: String::new(),
+                coinbase2: String::new(),
+                coinbase_merkle_path: vec![],
+                coinbase_witness_commitment: None,
+                job_sent_time: 0,
+                is_upstream_job: false,
+            })
+        };
+
+        store.insert(TemplateId::Braidpool(1), job_with_tip(tip_a));
+        assert_eq!(store.current_tip(), Some(tip_a));
+
+        // A newer template on a new tip becomes current.
+        store.insert(TemplateId::Braidpool(2), job_with_tip(tip_b));
+        assert_eq!(store.current_tip(), Some(tip_b));
     }
 
     #[test]

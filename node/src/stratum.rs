@@ -3443,6 +3443,12 @@ impl ConnectionMapping {
         &self.downstream_channel_mapping
     }
 
+    /// Number of registered worker names across all connections. A single miner
+    /// connection may register several named workers.
+    pub fn active_worker_count(&self) -> usize {
+        self.worker_to_peer.len()
+    }
+
     pub fn register_worker(&mut self, peer_addr: String, worker_name: String) {
         self.worker_to_peer.insert(worker_name, peer_addr);
     }

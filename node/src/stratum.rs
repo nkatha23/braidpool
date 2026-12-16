@@ -28,6 +28,7 @@ use tokio::{
 };
 use tokio_stream::StreamExt;
 use tokio_util::codec::{FramedRead, LinesCodec};
+use tokio_util::sync::CancellationToken;
 #[allow(unused_imports)]
 use tracing::{debug, error, info, trace, warn};
 
@@ -3717,7 +3718,7 @@ impl Server {
                          //Communication bridge between swarm and stratum service
                          let swarm_handler_arc_ref = Arc::clone(&swarm_handler);
                          //downstream channel for server2client communication to take place
-                         let (downstream_tx,mut downstream_rx) = mpsc::channel(1024);
+                         let (downstream_tx, downstream_rx) = mpsc::channel(1024);
                          let (control_tx, control_rx) = mpsc::channel(10);
                          //adding the new connection to the connection map
                          self.downstream_connection_mapping
@@ -3741,7 +3742,7 @@ impl Server {
                          let upstream_configure_tx_clone = upstream_configure_tx.clone();
 
                          tokio::spawn(async move{
-                             let _=  Self::handle_connection(downstream_client.clone(),peer_addr,reader,writer,&mut downstream_rx,global_job_store_clone,downstream_tx,notification_sender,swarm_handler_arc_ref,audit_dag_clone,upstream_share_tx_clone,connection_mapping_clone,upstream_configure_tx_clone,control_rx,).await;
+                             let _=  Self::handle_connection(downstream_client.clone(),peer_addr,reader,writer,downstream_rx,global_job_store_clone,downstream_tx,notification_sender,swarm_handler_arc_ref,audit_dag_clone,upstream_share_tx_clone,connection_mapping_clone,upstream_configure_tx_clone,control_rx,).await;
                              let counters = {
                                  let c = downstream_client.lock().await;
                                  c.share_counters
@@ -3809,8 +3810,8 @@ impl Server {
         downstream_client: Arc<Mutex<DownstreamClient>>,
         peer_addr: SocketAddr,
         stream_reader: OwnedReadHalf,
-        mut stream_writer: OwnedWriteHalf,
-        downstream_receiver: &mut mpsc::Receiver<String>,
+        stream_writer: OwnedWriteHalf,
+        mut downstream_receiver: mpsc::Receiver<String>,
         global_job_store: Arc<Mutex<GlobalJobStore>>,
         downstream_message_sender: mpsc::Sender<String>,
         notification_sender: mpsc::Sender<NotifyCmd>,
@@ -3836,34 +3837,84 @@ impl Server {
             "Handling new connection"
         );
 
-        loop {
-            tokio::select! {
-                msg_option = downstream_receiver.recv() => {
-                    match msg_option {
-                        Some(message) => {
-                            if message == DISCONNECT_SIGNAL {
-                                info!(peer = %peer_addr, "Received explicit disconnect signal");
-                                break;
-                            }
-                            debug!("Sending to {}: {}", peer_addr, message);
-                            if let Err(e) = tokio::time::timeout(
-                                std::time::Duration::from_secs(5),
-                                stream_writer.write_all(format!("{}\n", message).as_bytes())
-                            ).await {
-                                error!("Write error to {}: {}", peer_addr, e);
-                                break;
-                            }
-                        }
+        // Reader and writer run as independent tasks so a slow or backpressured
+        // write never stalls reads on this connection, and vice versa. They share
+        // only the bounded downstream channel and a cancellation token: whichever
+        // side ends cancels the token, the other observes it and exits, and both
+        // socket halves drop so the connection closes fully.
+        let shutdown = CancellationToken::new();
+
+        // Writer task: drain the downstream channel to the socket. Holds no locks.
+        // A miner only needs the newest job, so when several messages are already
+        // queued (a burst of templates behind a slow miner) the batch is collapsed
+        // to the latest mining.notify while every response is preserved in order.
+        // This keeps the bounded channel from ever delivering a stale job and caps
+        // how far a slow consumer can fall behind without growing memory.
+        let writer_shutdown = shutdown.clone();
+        let writer_handle = tokio::spawn(async move {
+            let mut stream_writer = stream_writer;
+            let mut batch: Vec<String> = Vec::new();
+            loop {
+                let first = tokio::select! {
+                    _ = writer_shutdown.cancelled() => break,
+                    msg_option = downstream_receiver.recv() => match msg_option {
+                        Some(message) => message,
                         None => {
                             info!(peer = %peer_addr, "Channel closed by main, disconnecting miner");
                             break;
                         }
+                    },
+                };
+                batch.clear();
+                batch.push(first);
+                while let Ok(message) = downstream_receiver.try_recv() {
+                    batch.push(message);
+                }
+                // Send only the most recent mining.notify; keep all other messages.
+                let latest_notify = batch
+                    .iter()
+                    .rposition(|m| m.contains("\"method\":\"mining.notify\""));
+                let mut disconnect = false;
+                for (index, message) in batch.iter().enumerate() {
+                    if message.contains("\"method\":\"mining.notify\"")
+                        && Some(index) != latest_notify
+                    {
+                        continue;
+                    }
+                    if message == DISCONNECT_SIGNAL {
+                        info!(peer = %peer_addr, "Received explicit disconnect signal");
+                        disconnect = true;
+                        break;
+                    }
+                    debug!("Sending to {}: {}", peer_addr, message);
+                    if let Err(e) = tokio::time::timeout(
+                        std::time::Duration::from_secs(5),
+                        stream_writer.write_all(format!("{}\n", message).as_bytes()),
+                    )
+                    .await
+                    {
+                        error!("Write error to {}: {}", peer_addr, e);
+                        disconnect = true;
+                        break;
                     }
                 }
+                if disconnect {
+                    break;
+                }
+            }
+            // Stop the reader as well.
+            writer_shutdown.cancel();
+        });
+
+        // Reader loop: parse miner requests and apply control messages.
+        let mut result: Result<(), Box<StratumErrors>> = Ok(());
+        loop {
+            tokio::select! {
+                _ = shutdown.cancelled() => break,
                 ctrl_msg = control_rx.recv() => {
                     match ctrl_msg {
                         Some(ControlMsg::UpdateExtranonce(new_bytes)) => {
-                            // We are inside the miner's own task. We can lock quickly because we own this loop. This does not block the Notifier.
+                            // We own the reader loop, so this short lock cannot block the Notifier.
                             let mut client = downstream_client.lock().await;
                             let old_extranonce = client.extranonce1.clone();
                             client.extranonce_history.push_front(old_extranonce);
@@ -3951,7 +4002,8 @@ impl Server {
                                 fatal = true,
                                 "Fatal error reading from stream"
                             );
-                            return Err(Box::new(StratumErrors::UnableToReadStream { error: e }));
+                            result = Err(Box::new(StratumErrors::UnableToReadStream { error: e }));
+                            break;
                         }
                         None => {
                             info!(
@@ -3965,7 +4017,11 @@ impl Server {
                 }
             }
         }
-        Ok(())
+
+        // Reader ended: stop the writer and wait for it to finish.
+        shutdown.cancel();
+        let _ = writer_handle.await;
+        result
     }
 }
 #[allow(dead_code, unused)]

@@ -78,6 +78,12 @@ pub struct Cli {
     #[arg(long, default_value = "false")]
     pub audit: bool,
 
+    /// Serve downstream miners immediately instead of waiting for the braid to sync
+    /// from peers. Intended for a single-node network (no peers to sync from) or for
+    /// benchmarking the stratum path in isolation.
+    #[arg(long, default_value = "false")]
+    pub standalone: bool,
+
     /// Upstream pool hostname (required if audit is enabled)
     #[arg(long)]
     pub upstream_host: Option<String>,

@@ -99,6 +99,11 @@ pub trait Rpc {
     #[method(name = "getbraidinfo")]
     async fn get_braid_info(&self) -> Result<Value, ErrorObjectOwned>;
 
+    /// Public aggregate pool hashrate (hashes/sec) over a rolling window, estimated from
+    /// all connected miners' accepted shares. No per-miner data is exposed.
+    #[method(name = "getpoolhashrate")]
+    async fn get_pool_hashrate(&self) -> Result<Value, ErrorObjectOwned>;
+
     #[method(name = "getnodeinfo")]
     async fn get_node_info(&self, bead_hash: String) -> Result<Value, ErrorObjectOwned>;
 
@@ -270,6 +275,43 @@ impl DashboardEvents {
 }
 
 // RPC Server implementation using channels
+/// Rolling window for the pool-wide hashrate estimate, in seconds.
+const POOL_HASHRATE_WINDOW_SECS: u64 = 600;
+
+/// Estimate pool-wide hashrate (hashes/sec) from bead work over the window ending at `now`
+/// (unix seconds). Sums the work of every bead whose `broadcast_timestamp` falls within
+/// `[now - window_secs, now]` and divides by the window. Operates on the braid's beads, so it
+/// covers all miners pool-wide and is the same at every node (the braid is shared), including in
+/// audit mode. Filtering by each bead's own timestamp means historical beads replayed from the
+/// database at startup are naturally excluded.
+///
+/// Each bead's work is `difficulty * 2^32`.
+// TODO: `weak_target` is currently hardcoded to difficulty-1, so today this is effectively the
+// bead rate times difficulty-1 work. Once the braidpool difficulty retarget (sets x_0) and
+// miner-selected difficulty are implemented and beads carry their real difficulty, this estimate
+// becomes accurate with no change here.
+fn estimate_pool_hashrate(beads: &[Bead], now: u64, window_secs: u64) -> f64 {
+    if window_secs == 0 {
+        return 0.0;
+    }
+    let cutoff = now.saturating_sub(window_secs);
+    let total_work: f64 = beads
+        .iter()
+        .filter(|bead| {
+            u64::from(
+                bead.uncommitted_metadata
+                    .broadcast_timestamp
+                    .to_consensus_u32(),
+            ) >= cutoff
+        })
+        .map(|bead| {
+            bitcoin::Target::from_compact(bead.committed_metadata.weak_target).difficulty_float()
+                * 2f64.powi(32)
+        })
+        .sum();
+    total_work / window_secs as f64
+}
+
 pub struct RpcServerImpl {
     braid_arc: Arc<RwLock<Braid>>,
     peer_manager: Arc<tokio::sync::RwLock<PeerManager>>,
@@ -891,6 +933,28 @@ impl RpcServer for RpcServerImpl {
 
         serde_json::to_value(&braid_info)
             .map_err(|_| ErrorObjectOwned::owned(2, "Internal Server Error", None::<()>))
+    }
+
+    async fn get_pool_hashrate(&self) -> Result<Value, ErrorObjectOwned> {
+        info!("Get pool hashrate request received");
+        // Pool-wide hashrate is estimated from the work of beads in the braid over a rolling
+        // window, not from this node's local stratum shares. braidpool is decentralized: a
+        // single node's stratum only sees its locally-connected miners, a fraction of the pool.
+        // The braid is the shared view of every miner's beads (and is populated the same way in
+        // audit mode), so this computes the same pool-wide number at every node.
+        let now = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let hashrate = {
+            let braid = self.braid_arc.read().await;
+            estimate_pool_hashrate(&braid.beads, now, POOL_HASHRATE_WINDOW_SECS)
+        };
+
+        Ok(serde_json::json!({
+            "pool_hashrate_hps": hashrate,
+            "window_secs": POOL_HASHRATE_WINDOW_SECS,
+        }))
     }
 
     async fn get_node_info(&self, bead_hash: String) -> Result<Value, ErrorObjectOwned> {
@@ -1917,6 +1981,86 @@ pub async fn test_get_braid_info_rpc() {
         braid_info.tips[0],
         compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string()
     );
+}
+
+#[tokio::test]
+pub async fn test_get_pool_hashrate_rpc() {
+    let test_bead1 = create_test_bead(1, None);
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        vec![test_bead1],
+        PoolNetwork::Cpunet,
+    )));
+    let (proxy_tx, _) = mpsc::unbounded_channel();
+
+    let (server_addr, _) = run_rpc_server(
+        Arc::clone(&braid),
+        "127.0.0.1:0",
+        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
+        Arc::new(Mutex::new(stratum::BlockTemplate::default())),
+        proxy_tx,
+        None,
+        test_db_tx(),
+    )
+    .await
+    .unwrap();
+    let client: HttpClient = HttpClient::builder()
+        .build(format!("http://{}", server_addr))
+        .unwrap();
+
+    let response: Value = client
+        .request("getpoolhashrate", ArrayParams::new())
+        .await
+        .unwrap();
+
+    // No shares recorded yet, so hashrate is zero; the window is reported.
+    assert_eq!(response["pool_hashrate_hps"], 0.0);
+    assert!(response["window_secs"].as_u64().unwrap() > 0);
+}
+
+#[test]
+fn estimate_pool_hashrate_sums_recent_and_excludes_old() {
+    let now: u64 = 1_700_000_000;
+    let window: u64 = 600;
+    let diff1 = 0x1d00ffff; // difficulty-1 target; one share's work is 2^32.
+
+    // Bead with a chosen broadcast timestamp and difficulty-1 target.
+    let bead_at = |nonce: u32, ts: u64| {
+        let mut bead = create_test_bead(nonce, None);
+        bead.uncommitted_metadata.broadcast_timestamp =
+            bitcoin::absolute::Time::from_consensus(ts as u32).unwrap();
+        bead.committed_metadata.weak_target = bitcoin::CompactTarget::from_consensus(diff1);
+        bead
+    };
+    let recent = |nonce: u32| bead_at(nonce, now);
+    let old = |nonce: u32| bead_at(nonce, now - 10 * window);
+
+    let work_per_bead = 2f64.powi(32);
+
+    // No beads -> zero.
+    assert_eq!(estimate_pool_hashrate(&[], now, window), 0.0);
+
+    // Many miners: every recent bead in the braid counts toward the pool-wide number.
+    let many: Vec<Bead> = (0..50).map(recent).collect();
+    let expected = 50.0 * work_per_bead / window as f64;
+    let got = estimate_pool_hashrate(&many, now, window);
+    assert!(
+        (got - expected).abs() / expected < 1e-9,
+        "recent beads should sum: got {got}, expected {expected}"
+    );
+
+    // Beads older than the window are excluded; a mix counts only the recent ones.
+    let mut mixed: Vec<Bead> = (0..50).map(recent).collect();
+    mixed.extend((50..80).map(old));
+    let got_mixed = estimate_pool_hashrate(&mixed, now, window);
+    assert!(
+        (got_mixed - expected).abs() / expected < 1e-9,
+        "old beads must be excluded: got {got_mixed}, expected {expected}"
+    );
+
+    // All old -> zero.
+    let all_old: Vec<Bead> = (0..10).map(old).collect();
+    assert_eq!(estimate_pool_hashrate(&all_old, now, window), 0.0);
 }
 
 #[tokio::test]

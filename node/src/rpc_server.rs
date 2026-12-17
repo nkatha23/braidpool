@@ -99,6 +99,11 @@ pub trait Rpc {
     #[method(name = "getbraidinfo")]
     async fn get_braid_info(&self) -> Result<Value, ErrorObjectOwned>;
 
+    /// Public pool overview: aggregate counts and the current difficulty.
+    /// Exposes only pool-level rollups — never per-miner identity, IP, or earnings.
+    #[method(name = "getpoolstats")]
+    async fn get_pool_stats(&self) -> Result<Value, ErrorObjectOwned>;
+
     #[method(name = "getnodeinfo")]
     async fn get_node_info(&self, bead_hash: String) -> Result<Value, ErrorObjectOwned>;
 
@@ -891,6 +896,51 @@ impl RpcServer for RpcServerImpl {
 
         serde_json::to_value(&braid_info)
             .map_err(|_| ErrorObjectOwned::owned(2, "Internal Server Error", None::<()>))
+    }
+
+    async fn get_pool_stats(&self) -> Result<Value, ErrorObjectOwned> {
+        info!("Get pool stats request received");
+
+        // Public pool overview: only aggregate rollups and the current difficulty are
+        // exposed here. Per-miner identity, IP, and earnings are deliberately excluded —
+        // those belong to a miner-authenticated endpoint, not this public method.
+        let (network, bead_count, cohort_count, tip_count) = {
+            let braid_data = self.braid_arc.read().await;
+            (
+                braid_data.network.name().to_string(),
+                braid_data.beads.len(),
+                braid_data.cohorts.len(),
+                braid_data.tips.len(),
+            )
+        };
+
+        // Counts only — connected miner connections and registered worker names, never
+        // their addresses.
+        let (active_miners, active_workers) = {
+            let mapping = self.stratum_connection_mapping.read().await;
+            (
+                mapping.downstream_channel_mapping.len(),
+                mapping.active_worker_count(),
+            )
+        };
+
+        let connected_peers = self.peer_manager.read().await.num_connected_peers();
+
+        let difficulty_bits = {
+            let latest = self.latest_block.lock().await;
+            format!("{:08x}", latest.bits.to_consensus())
+        };
+
+        Ok(serde_json::json!({
+            "network": network,
+            "active_miners": active_miners,
+            "active_workers": active_workers,
+            "connected_peers": connected_peers,
+            "bead_count": bead_count,
+            "cohort_count": cohort_count,
+            "tip_count": tip_count,
+            "difficulty_bits": difficulty_bits,
+        }))
     }
 
     async fn get_node_info(&self, bead_hash: String) -> Result<Value, ErrorObjectOwned> {
@@ -1917,6 +1967,65 @@ pub async fn test_get_braid_info_rpc() {
         braid_info.tips[0],
         compute_block_hash(&test_bead1.block_header, PoolNetwork::Cpunet).to_string()
     );
+}
+
+#[tokio::test]
+pub async fn test_get_pool_stats_rpc() {
+    let test_bead1 = create_test_bead(1, None);
+    let genesis_beads = vec![test_bead1.clone()];
+
+    let braid: Arc<RwLock<braid::Braid>> = Arc::new(RwLock::new(braid::Braid::new(
+        genesis_beads,
+        PoolNetwork::Cpunet,
+    )));
+
+    let (proxy_tx, _) = mpsc::unbounded_channel();
+
+    let (server_addr, _) = run_rpc_server(
+        Arc::clone(&braid),
+        "127.0.0.1:0",
+        Arc::new(tokio::sync::RwLock::new(PeerManager::new(8))),
+        Arc::new(tokio::sync::RwLock::new(stratum::ConnectionMapping::new())),
+        Arc::new(Mutex::new(stratum::BlockTemplate::default())),
+        proxy_tx,
+        None,
+        test_db_tx(),
+    )
+    .await
+    .unwrap();
+    let target_uri = format!("http://{}", server_addr);
+    let client: HttpClient = HttpClient::builder().build(target_uri).unwrap();
+
+    let response: Result<Value, jsonrpsee::core::ClientError> =
+        client.request("getpoolstats", ArrayParams::new()).await;
+
+    assert!(response.is_ok());
+    let stats = response.unwrap();
+
+    // Public aggregate fields for a 1-bead braid with no miners or peers connected.
+    assert_eq!(stats["network"], PoolNetwork::Cpunet.name());
+    assert_eq!(stats["bead_count"], 1);
+    assert_eq!(stats["cohort_count"], 1);
+    assert_eq!(stats["tip_count"], 1);
+    assert_eq!(stats["active_miners"], 0);
+    assert_eq!(stats["active_workers"], 0);
+    assert_eq!(stats["connected_peers"], 0);
+    assert!(stats["difficulty_bits"].is_string());
+
+    // The public method must not leak any per-miner private data.
+    let obj = stats.as_object().unwrap();
+    for leak in [
+        "miner_ip",
+        "miner_ips",
+        "payout_address",
+        "earnings",
+        "comm_pub_key",
+    ] {
+        assert!(
+            !obj.contains_key(leak),
+            "public pool stats must not expose {leak}"
+        );
+    }
 }
 
 #[tokio::test]

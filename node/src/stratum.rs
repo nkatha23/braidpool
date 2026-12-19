@@ -305,7 +305,7 @@ impl DownstreamClient {
         &mut self,
         client_request: StandardRequest,
         global_job_store: Arc<Mutex<GlobalJobStore>>,
-        response_message_sender: mpsc::Sender<String>,
+        response_message_sender: mpsc::Sender<OutboundMessage>,
         notification_sender: mpsc::Sender<NotifyCmd>,
         peer_addr: String,
         swarm_handler: Arc<Mutex<SwarmHandler>>,
@@ -425,7 +425,10 @@ impl DownstreamClient {
                     response = %response_json_string,
                     "Sending response to downstream"
                 );
-                match response_message_sender.send(response_json_string).await {
+                match response_message_sender
+                    .send(response_json_string.into())
+                    .await
+                {
                     Ok(_) => {
                         debug!(
                             connection_id = %connection_id_hex,
@@ -457,7 +460,7 @@ impl DownstreamClient {
                             "params": [miner_difficulty]
                         });
                         if let Err(e) = response_message_sender
-                            .send(serde_json::to_string(&set_difficulty_msg).unwrap())
+                            .send(serde_json::to_string(&set_difficulty_msg).unwrap().into())
                             .await
                         {
                             error!("Failed to send difficulty to miner: {}", e);
@@ -2542,7 +2545,7 @@ impl Notifier {
         })?;
         connection_entry
             .sender
-            .send(json_str.clone())
+            .send(json_str.clone().into())
             .await
             .map_err(|e| StratumErrors::NotifyMessageNotSent {
                 error: format!("Failed to send upstream job to {}: {}", peer_addr, e),
@@ -2689,7 +2692,14 @@ impl Notifier {
                                     continue;
                                 }
                             };
-                        if let Err(e) = connection_info.sender.send(job_notification_json).await {
+                        if let Err(e) = connection_info
+                            .sender
+                            .send(OutboundMessage::notify(
+                                job_notification_json,
+                                template_ready_at,
+                            ))
+                            .await
+                        {
                             error!(
                                 connection_id = %connection_id_hex,
                                 peer = %peer_adr,
@@ -2917,7 +2927,11 @@ impl Notifier {
                             return Err(error);
                         }
                     };
-                    match connection_entry.sender.send(job_notification).await {
+                    match connection_entry
+                        .sender
+                        .send(OutboundMessage::notify(job_notification, requested_at))
+                        .await
+                    {
                         Ok(_) => {
                             let latency_us = requested_at.elapsed().as_micros();
                             let queue_depth =
@@ -2933,7 +2947,7 @@ impl Notifier {
                         Err(error) => {
                             return Err(StratumErrors::NotifyMessageNotSent {
                                 error: error.to_string(),
-                                msg: error.0,
+                                msg: error.0.text,
                                 msg_type: "LatestTemplateSent".to_string(),
                             })
                         }
@@ -3055,7 +3069,10 @@ impl Notifier {
                     for (peer_addr, downstream_channel) in &downstream_channel_mapping {
                         if let Err(e) = downstream_channel
                             .sender
-                            .send(job_notification_str.clone())
+                            .send(OutboundMessage::notify(
+                                job_notification_str.clone(),
+                                ready_at,
+                            ))
                             .await
                         {
                             error!("Failed to send upstream job to {}: {}", peer_addr, e);
@@ -3153,10 +3170,9 @@ impl Notifier {
                                     "method": "mining.set_extranonce",
                                     "params": [new_extranonce1_hex, 1]
                                 });
-                                if let Err(e) = connection_entry
-                                    .sender
-                                    .try_send(serde_json::to_string(&set_extranonce_msg).unwrap())
-                                {
+                                if let Err(e) = connection_entry.sender.try_send(
+                                    serde_json::to_string(&set_extranonce_msg).unwrap().into(),
+                                ) {
                                     error!(peer = %peer_addr, "Miner buffer full or closed. Disconnecting: {}", e);
                                     failed_peers.push(peer_addr.clone());
                                 } else {
@@ -3195,7 +3211,7 @@ impl Notifier {
                     for (peer_addr, channel) in downstream_channel_mapping.iter() {
                         if let Err(e) = channel
                             .sender
-                            .send(serde_json::to_string(&set_difficulty_msg).unwrap())
+                            .send(serde_json::to_string(&set_difficulty_msg).unwrap().into())
                             .await
                         {
                             error!("Failed to send difficulty to {}: {}", peer_addr, e);
@@ -3229,11 +3245,40 @@ pub enum ControlMsg {
     UpdateExtranonce(Vec<u8>),
 }
 
+/// A message queued to a downstream peer's writer task. Carries the serialized wire text and,
+/// for `mining.notify` messages, the instant the template became ready — so the writer can log
+/// true end-to-end delivery latency when the message is actually written to the socket (unlike
+/// the enqueue latency measured when the message is placed on the channel).
+#[derive(Debug, Clone)]
+pub struct OutboundMessage {
+    pub text: String,
+    pub notify_ready_at: Option<std::time::Instant>,
+}
+
+impl OutboundMessage {
+    /// A `mining.notify` carrying the template-ready instant for delivery-latency measurement.
+    pub fn notify(text: String, ready_at: std::time::Instant) -> Self {
+        Self {
+            text,
+            notify_ready_at: Some(ready_at),
+        }
+    }
+}
+
+impl From<String> for OutboundMessage {
+    fn from(text: String) -> Self {
+        Self {
+            text,
+            notify_ready_at: None,
+        }
+    }
+}
+
 ///Connection information associated with each downstream peer associated along with the mapped `Sender_channel` for sending downstream responses and communication.
 #[derive(Debug, Clone)]
 pub struct ConnectionInfo {
     pub connection_id: u32,
-    pub sender: mpsc::Sender<String>,
+    pub sender: mpsc::Sender<OutboundMessage>,
     pub control_tx: mpsc::Sender<ControlMsg>,
 }
 
@@ -3428,12 +3473,12 @@ impl ConnectionMapping {
             });
             let _ = connection_info
                 .sender
-                .try_send(serde_json::to_string(&error_msg).unwrap());
+                .try_send(serde_json::to_string(&error_msg).unwrap().into());
 
             // Then send disconnect signal
             let _ = connection_info
                 .sender
-                .try_send(DISCONNECT_SIGNAL.to_string());
+                .try_send(DISCONNECT_SIGNAL.to_string().into());
             info!(
                 peer = %peer_addr,
                 connection_id = %connection_info.connection_id,
@@ -3465,7 +3510,7 @@ impl ConnectionMapping {
             // Send the explicit signal
             let _ = connection_info
                 .sender
-                .try_send(DISCONNECT_SIGNAL.to_string());
+                .try_send(DISCONNECT_SIGNAL.to_string().into());
 
             // Drop the connection info, closes the channel
             drop(connection_info);
@@ -3506,7 +3551,10 @@ impl ConnectionMapping {
         self.worker_to_peer.get(worker_name)
     }
 
-    pub fn get_channel_for_worker(&self, worker_name: &str) -> Option<&mpsc::Sender<String>> {
+    pub fn get_channel_for_worker(
+        &self,
+        worker_name: &str,
+    ) -> Option<&mpsc::Sender<OutboundMessage>> {
         self.get_peer_for_worker(worker_name)
             .and_then(|peer| self.downstream_channel_mapping.get(peer))
             .map(|info| &info.sender)
@@ -3516,7 +3564,7 @@ impl ConnectionMapping {
         &mut self,
         peer_addr: String,
         connection_id: u32,
-        peer_msg_sender: mpsc::Sender<String>,
+        peer_msg_sender: mpsc::Sender<OutboundMessage>,
         control_tx: mpsc::Sender<ControlMsg>,
     ) {
         self.downstream_channel_mapping.insert(
@@ -3865,9 +3913,9 @@ impl Server {
         peer_addr: SocketAddr,
         stream_reader: OwnedReadHalf,
         mut stream_writer: OwnedWriteHalf,
-        downstream_receiver: &mut mpsc::Receiver<String>,
+        downstream_receiver: &mut mpsc::Receiver<OutboundMessage>,
         global_job_store: Arc<Mutex<GlobalJobStore>>,
-        downstream_message_sender: mpsc::Sender<String>,
+        downstream_message_sender: mpsc::Sender<OutboundMessage>,
         notification_sender: mpsc::Sender<NotifyCmd>,
         swarm_handler: Arc<Mutex<SwarmHandler>>,
         audit_dag: Option<Arc<Mutex<crate::audit::AuditDAG>>>,
@@ -3896,7 +3944,7 @@ impl Server {
                 msg_option = downstream_receiver.recv() => {
                     match msg_option {
                         Some(message) => {
-                            if message == DISCONNECT_SIGNAL {
+                            if message.text == DISCONNECT_SIGNAL {
                                 info!(
                                     peer = %peer_addr,
                                     pending_messages = downstream_receiver.len(),
@@ -3904,18 +3952,41 @@ impl Server {
                                 );
                                 break;
                             }
-                            debug!("Sending to {}: {}", peer_addr, message);
-                            if let Err(e) = tokio::time::timeout(
+                            debug!("Sending to {}: {}", peer_addr, message.text);
+                            match tokio::time::timeout(
                                 std::time::Duration::from_secs(5),
-                                stream_writer.write_all(format!("{}\n", message).as_bytes())
-                            ).await {
-                                error!(
-                                    peer = %peer_addr,
-                                    pending_messages = downstream_receiver.len(),
-                                    error = %e,
-                                    "Write timed out; closing connection with messages still queued"
-                                );
-                                break;
+                                stream_writer.write_all(format!("{}\n", message.text).as_bytes()),
+                            )
+                            .await
+                            {
+                                Ok(Ok(())) => {
+                                    // True end-to-end delivery latency: from template-ready to the
+                                    // socket write, measured here rather than at enqueue time.
+                                    if let Some(ready_at) = message.notify_ready_at {
+                                        debug!(
+                                            peer = %peer_addr,
+                                            latency_us = %ready_at.elapsed().as_micros(),
+                                            "mining.notify delivered to miner"
+                                        );
+                                    }
+                                }
+                                Ok(Err(io_error)) => {
+                                    error!(
+                                        peer = %peer_addr,
+                                        pending_messages = downstream_receiver.len(),
+                                        error = %io_error,
+                                        "Write failed; closing connection with messages still queued"
+                                    );
+                                    break;
+                                }
+                                Err(_elapsed) => {
+                                    error!(
+                                        peer = %peer_addr,
+                                        pending_messages = downstream_receiver.len(),
+                                        "Write timed out; closing connection with messages still queued"
+                                    );
+                                    break;
+                                }
                             }
                         }
                         None => {
@@ -3987,7 +4058,7 @@ impl Server {
                                         });
 
                                         if let Err(e) = downstream_message_sender
-                                            .send(error_response.to_string())
+                                            .send(error_response.to_string().into())
                                             .await
                                         {
                                             error!("Failed to send error response: {}", e);
@@ -5442,6 +5513,20 @@ mod test {
             template_ready_at, sent_at,
             "instant must not be re-derived after the channel hop"
         );
+    }
+
+    #[test]
+    fn outbound_message_tags_only_notifies_with_a_timestamp() {
+        // Plain messages (responses, difficulty, disconnect) carry no timestamp.
+        let plain: OutboundMessage = "a-response".to_string().into();
+        assert_eq!(plain.text, "a-response");
+        assert!(plain.notify_ready_at.is_none());
+
+        // A notify carries the template-ready instant so the writer can log delivery latency.
+        let ready_at = Instant::now();
+        let notify = OutboundMessage::notify("a-notify".to_string(), ready_at);
+        assert_eq!(notify.text, "a-notify");
+        assert_eq!(notify.notify_ready_at, Some(ready_at));
     }
 }
 
